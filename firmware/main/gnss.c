@@ -6,6 +6,7 @@
 #include <stdint.h>
 #include <stdio.h>
 
+#include "config.h"
 #include "esp_check.h"
 #include "esp_log.h"
 #include "ntrip_caster.h"
@@ -16,6 +17,26 @@
 #define GNSS_CMD_BUF_SIZE 128
 
 static const char* TAG = "gnss";
+
+// Map the CFG_DEVICE_ID string to the 12-bit RTCM DF003 reference station ID
+// using FNV-1a. DF003 value 0 is reserved, so keep the result in 1..4095.
+static uint16_t gnss_rtcm_station_id(void)
+{
+    const char* device_id = config_get(CFG_DEVICE_ID);
+    if (device_id == NULL || device_id[0] == '\0')
+    {
+        return 1;
+    }
+
+    uint32_t hash = 2166136261u;
+    for (const char* p = device_id; *p != '\0'; p++)
+    {
+        hash ^= (uint8_t)*p;
+        hash *= 16777619u;
+    }
+
+    return (uint16_t)((hash % 4095u) + 1u);
+}
 
 // UBlox UART1 default configuration:
 // TX:  38400 baud, 8 bits, no parity bit, 1 stop bit.
@@ -170,6 +191,10 @@ esp_err_t gnss_set_mode_base(
     int32_t height_hp = (int32_t)(height_e4 % 100);   // scale: 0.1, in millimeters
 
     static char cmd[GNSS_CMD_BUF_SIZE];
+
+    // Set the RTCM DF003 reference station ID carried inside RTCM 1005/1006 (and other RTCM messages)
+    snprintf(cmd, sizeof(cmd), "CFG-VALSET 0 1 0 0 CFG-RTCM-DF003_OUT %u", (unsigned)gnss_rtcm_station_id());
+    ESP_GOTO_ON_ERROR(uart1_send_command(cmd), fail, TAG, "Failed to set RTCM reference station ID");
 
     // Set LLH position type and fixed position parameters before enabling Fixed Base mode
     ESP_GOTO_ON_ERROR(uart1_send_command("CFG-VALSET 0 1 0 0 CFG-TMODE-POS_TYPE 1"), fail, TAG, "Failed to set POS_TYPE");

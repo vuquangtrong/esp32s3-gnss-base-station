@@ -39,6 +39,7 @@ static uint8_t g_uart_buf[NTRIP_CASTER_UART_BUF_SIZE];
 static char g_req_buf[NTRIP_CASTER_REQ_BUF_SIZE];
 static char g_resp_buf[NTRIP_CASTER_RESP_BUF_SIZE];
 static char g_str_buf[NTRIP_CASTER_RESP_BUF_SIZE];
+static char g_station_id_buf[CFG_VALUE_LENGTH_MAX];
 
 static void ntrip_caster_update_status(void)
 {
@@ -69,19 +70,46 @@ static void ntrip_caster_close_all_clients(void)
     ntrip_caster_update_status();
 }
 
+static const char* ntrip_caster_station_id(void)
+{
+    const char* device_id = config_get(CFG_DEVICE_ID);
+    if (device_id == NULL || device_id[0] == '\0')
+    {
+        return NTRIP_CASTER_MOUNTPOINT;
+    }
+
+    // STR fields are ';'-separated and records are CRLF-terminated, so strip separators
+    // and control characters from the user-controlled device ID to keep the record valid
+    size_t out = 0;
+    for (size_t i = 0; device_id[i] != '\0' && (out + 1) < sizeof(g_station_id_buf); i++)
+    {
+        char c = device_id[i];
+        if (c == ';' || c == '\r' || c == '\n')
+        {
+            continue;
+        }
+        g_station_id_buf[out++] = c;
+    }
+    g_station_id_buf[out] = '\0';
+
+    return (out > 0) ? g_station_id_buf : NTRIP_CASTER_MOUNTPOINT;
+}
+
 static void ntrip_caster_send_sourcetable(int fd, bool is_v2)
 {
+    const char* station_id = ntrip_caster_station_id();
     const char* lat = config_get(CFG_BASE_LAT);
     const char* lon = config_get(CFG_BASE_LON);
     const char* height = config_get(CFG_BASE_HEIGHT);
 
-    // Format standard 19-field NTRIP STR record with configured Base LLH and RTCM3 message types enabled in BASE mode
+    // Format standard 19-field NTRIP STR record with configured Reference Station ID,
+    // Base LLH and RTCM3 message types enabled in BASE mode
     int body_len = snprintf(
         g_str_buf, sizeof(g_str_buf),
-        "STR;" NTRIP_CASTER_MOUNTPOINT ";" NTRIP_CASTER_MOUNTPOINT
+        "STR;" NTRIP_CASTER_MOUNTPOINT ";%s"
         ";RTCM 3.3;1005(1),1074(1),1084(1),1094(1),1124(1),1230(1);2;GPS+GLO+GAL+BDS;NONE;VNM;%s;%s;0;0;u-blox;none;B;N;9600;%s\r\n"
         "ENDSOURCETABLE\r\n",
-        (lat != NULL) ? lat : "0.0", (lon != NULL) ? lon : "0.0", (height != NULL) ? height : "0.0"
+        station_id, (lat != NULL) ? lat : "0.0", (lon != NULL) ? lon : "0.0", (height != NULL) ? height : "0.0"
     );
 
     if (body_len <= 0 || (size_t)body_len >= sizeof(g_str_buf))

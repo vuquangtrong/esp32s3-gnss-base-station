@@ -1047,6 +1047,7 @@ uint32_t ubx_gen_cmd(const char* msg, uint8_t* buff, size_t buff_size)
             "USBOUTPROT-UBX",
             "USBOUTPROT-NMEA",
             "USBOUTPROT-RTCM3X",
+            "RTCM-DF003_OUT",
             ""
         };
 
@@ -1104,7 +1105,7 @@ uint32_t ubx_gen_cmd(const char* msg, uint8_t* buff, size_t buff_size)
             0x10740001, 0x10740002, 0x10740004, 0x40530001, 0x20530002, 0x20530003, 0x20530004, 0x10530005, 0x10530006, 0x10750001, 0x10750002, 0x10750003,
             0x10750004, 0x10760001, 0x10760002, 0x10760004, 0x10650001, 0x10650002, 0x3065000a, 0x3065000b, 0x3065000c, 0x5065000d, 0x5065000e, 0x5065000f,
             0x50650010, 0x50650011, 0x50650012, 0x50650013, 0x50650014, 0x50650015, 0x50650016, 0x50650017, 0x50650018, 0x10770001, 0x10770002, 0x10770003,
-            0x10770004, 0x10780001, 0x10780002, 0x10780004
+            0x10770004, 0x10780001, 0x10780002, 0x10780004, 0x30090001
         };
 
         static const uint8_t vprm[] = {
@@ -1130,7 +1131,7 @@ uint32_t ubx_gen_cmd(const char* msg, uint8_t* buff, size_t buff_size)
             FU1, FU1, FU1, FU1, FU1, FU1, FU1, FU1, FU1, FU1, FU1, FI4, FI4, FI4, FI1, FI1, FI1, FI4, FI4, FI4, FI1, FI1, FI1, FU4, FU4, FU4, FU1, FU1,
             FI2, FU4, FU4, FU4, FU4, FU4, FU4, FR8, FR8, FI4, FU1, FU1, FU1, FU1, FU1, FU1, FU4, FU4, FU4, FU4, FU4, FU4, FR8, FR8, FI4, FU1, FU1, FU1,
             FU1, FU1, FU1, FU4, FU1, FU1, FU1, FU1, FU1, FU1, FU1, FU1, FU1, FU1, FU1, FU4, FU1, FU1, FU1, FU1, FU1, FU1, FU1, FU1, FU1, FU1, FU1, FU1,
-            FU1, FU1, FU2, FU2, FU2, FU8, FU8, FU8, FU8, FU8, FU8, FU8, FU8, FU8, FU8, FU8, FU8, FU1, FU1, FU1, FU1, FU1, FU1, FU1
+            FU1, FU1, FU2, FU2, FU2, FU8, FU8, FU8, FU8, FU8, FU8, FU8, FU8, FU8, FU8, FU8, FU8, FU1, FU1, FU1, FU1, FU1, FU1, FU1, FU2
         };
 
         if (strncmp(args[j], "CFG-", 4))
