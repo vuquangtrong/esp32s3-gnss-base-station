@@ -7,6 +7,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/select.h>
 #include <sys/stat.h>
 #include <sys/unistd.h>
 
@@ -17,6 +18,7 @@
 #include "esp_littlefs.h"
 #include "esp_log.h"
 #include "freertos/FreeRTOS.h"
+#include "freertos/semphr.h"
 #include "freertos/task.h"
 #include "fw_update.h"
 #include "gnss.h"
@@ -38,6 +40,17 @@ static uint8_t g_uart_buf[SERVER_UART_BUF_LEN];
 
 // Flag set when a new WebSocket client connects so the broadcast task immediately sends a status snapshot
 static volatile bool g_ws_client_joined = false;
+
+typedef struct
+{
+    httpd_ws_type_t type;
+    const uint8_t* payload;
+    size_t len;
+} server_ws_work_t;
+
+static server_ws_work_t g_ws_work;
+static StaticSemaphore_t g_ws_work_done_buf;
+static SemaphoreHandle_t g_ws_work_done = NULL;
 
 // Cached ETag for files
 static etag_cache_entry_t g_etag_cache[ETAG_CACHE_MAX];
@@ -745,40 +758,90 @@ static esp_err_t server_handle_ws(httpd_req_t* req)
     return ESP_OK;
 }
 
-static void server_ws_broadcast(httpd_ws_type_t type, const uint8_t* payload, size_t len)
+static void server_ws_broadcast_work(void* arg)
 {
-    if (g_server == NULL || payload == NULL || len == 0)
+    const server_ws_work_t* work = (const server_ws_work_t*)arg;
+    if (g_server == NULL || work == NULL || work->payload == NULL || work->len == 0)
     {
+        if (g_ws_work_done != NULL)
+        {
+            xSemaphoreGive(g_ws_work_done);
+        }
         return;
     }
 
     size_t fds = SERVER_WS_CLIENTS_MAX;
     int client_fds[SERVER_WS_CLIENTS_MAX] = {0};
-    if (httpd_get_client_list(g_server, &fds, client_fds) != ESP_OK)
+    if (httpd_get_client_list(g_server, &fds, client_fds) == ESP_OK)
+    {
+        httpd_ws_frame_t ws_pkt = {
+            .final = true,
+            .fragmented = false,
+            .type = work->type,
+            .payload = (uint8_t*)work->payload,
+            .len = work->len,
+        };
+
+        for (size_t i = 0; i < fds; i++)
+        {
+            int fd = client_fds[i];
+            if (fd < 0 || httpd_ws_get_fd_info(g_server, fd) != HTTPD_WS_CLIENT_WEBSOCKET)
+            {
+                continue;
+            }
+
+            // Avoid blocking the single-threaded httpd task on a stalled WebSocket client
+            fd_set write_fds;
+            FD_ZERO(&write_fds);
+            FD_SET(fd, &write_fds);
+            struct timeval tv = {.tv_sec = 0, .tv_usec = 0};
+            int ready = select(fd + 1, NULL, &write_fds, NULL, &tv);
+            if (ready == 0)
+            {
+                continue;
+            }
+            if (ready < 0)
+            {
+                httpd_sess_trigger_close(g_server, fd);
+                continue;
+            }
+
+            if (httpd_ws_send_frame_async(g_server, fd, &ws_pkt) != ESP_OK)
+            {
+                httpd_sess_trigger_close(g_server, fd);
+            }
+        }
+    }
+
+    if (g_ws_work_done != NULL)
+    {
+        xSemaphoreGive(g_ws_work_done);
+    }
+}
+
+static void server_ws_broadcast(httpd_ws_type_t type, const uint8_t* payload, size_t len)
+{
+    if (g_server == NULL || g_ws_work_done == NULL || payload == NULL || len == 0)
     {
         return;
     }
 
-    httpd_ws_frame_t ws_pkt = {
-        .final = true,
-        .fragmented = false,
-        .type = type,
-        .payload = (uint8_t*)payload,
-        .len = len,
-    };
+    g_ws_work.type = type;
+    g_ws_work.payload = payload;
+    g_ws_work.len = len;
 
-    // Send frame asynchronously to all active WebSocket connections
-    for (size_t i = 0; i < fds; i++)
+    // Dispatch send onto the httpd task so socket operations never race with httpd
+    if (httpd_queue_work(g_server, server_ws_broadcast_work, &g_ws_work) == ESP_OK)
     {
-        if (httpd_ws_get_fd_info(g_server, client_fds[i]) == HTTPD_WS_CLIENT_WEBSOCKET)
-        {
-            httpd_ws_send_frame_async(g_server, client_fds[i], &ws_pkt);
-        }
+        xSemaphoreTake(g_ws_work_done, portMAX_DELAY);
     }
 }
 
 static void server_ws_task(void* arg)
 {
+    (void)arg;
+    TickType_t last_status_tick = 0;
+
     while (1)
     {
         // Forward raw GNSS UART bytes (UBX frames) as binary WebSocket frames
@@ -788,10 +851,13 @@ static void server_ws_task(void* arg)
             server_ws_broadcast(HTTPD_WS_TYPE_BINARY, g_uart_buf, (size_t)len);
         }
 
-        // Broadcast JSON status whenever system status changes or a new WebSocket client joins
-        if (status_has_changed() || g_ws_client_joined)
+        // Send status immediately when a new client joins, or throttle periodic updates
+        TickType_t now = xTaskGetTickCount();
+        bool client_joined = g_ws_client_joined;
+        if (client_joined || (status_has_changed() && (now - last_status_tick) >= pdMS_TO_TICKS(SERVER_STATUS_INTERVAL_MS)))
         {
             g_ws_client_joined = false;
+            last_status_tick = now;
             const char* status_json = status_get_all();
             server_ws_broadcast(HTTPD_WS_TYPE_TEXT, (const uint8_t*)status_json, strlen(status_json));
         }
@@ -992,11 +1058,15 @@ esp_err_t server_init(void)
 
     httpd_config_t config = HTTPD_DEFAULT_CONFIG();
     config.stack_size = 8192;
-    // Allow up to 13 client sockets (LWIP max 16 minus 3 internal server sockets)
-    // and enable LRU purging so idle connections do not block new clients
-    config.max_open_sockets = 13;
+    // Leave socket headroom for httpd internals (3), ntrip_caster (5), and outgoing clients
+    // so LRU purging always triggers before LWIP runs out of sockets
+    config.max_open_sockets = SERVER_MAX_OPEN_SOCKETS;
     config.max_uri_handlers = 16;
     config.lru_purge_enable = true;
+    config.keep_alive_enable = true;
+    config.keep_alive_idle = SERVER_KEEP_ALIVE_IDLE_S;
+    config.keep_alive_interval = SERVER_KEEP_ALIVE_INTERVAL_S;
+    config.keep_alive_count = SERVER_KEEP_ALIVE_COUNT;
     config.uri_match_fn = httpd_uri_match_wildcard;
 
     ret = httpd_start(&g_server, &config);
@@ -1028,6 +1098,8 @@ esp_err_t server_init(void)
     {
         httpd_register_uri_handler(g_server, &uris[i]);
     }
+
+    g_ws_work_done = xSemaphoreCreateBinaryStatic(&g_ws_work_done_buf);
 
     if (xTaskCreate(server_ws_task, "server_ws", 4096, NULL, 5, NULL) != pdPASS)
     {

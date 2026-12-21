@@ -26,6 +26,7 @@ static const char* TAG = "ntrip_caster";
 // Non-blocking TCP listening socket and active client socket table (-1 = empty slot)
 static int g_listen_fd = -1;
 static int g_client_fds[NTRIP_CASTER_MAX_CLIENTS];
+static uint8_t g_client_stall_cnt[NTRIP_CASTER_MAX_CLIENTS];
 
 // Task handle and state flags:
 // - g_caster_active: requested state (true in BASE mode, false in ROVER/PPP mode)
@@ -65,6 +66,7 @@ static void ntrip_caster_close_all_clients(void)
         {
             close(g_client_fds[i]);
             g_client_fds[i] = -1;
+            g_client_stall_cnt[i] = 0;
         }
     }
     ntrip_caster_update_status();
@@ -245,7 +247,17 @@ static void ntrip_caster_accept_clients(void)
     int nodelay = 1;
     setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &nodelay, sizeof(nodelay));
 
+    int keepalive = 1;
+    int keepidle = NTRIP_CASTER_KEEPALIVE_IDLE_S;
+    int keepintvl = NTRIP_CASTER_KEEPALIVE_INTERVAL_S;
+    int keepcnt = NTRIP_CASTER_KEEPALIVE_COUNT;
+    setsockopt(fd, SOL_SOCKET, SO_KEEPALIVE, &keepalive, sizeof(keepalive));
+    setsockopt(fd, IPPROTO_TCP, TCP_KEEPIDLE, &keepidle, sizeof(keepidle));
+    setsockopt(fd, IPPROTO_TCP, TCP_KEEPINTVL, &keepintvl, sizeof(keepintvl));
+    setsockopt(fd, IPPROTO_TCP, TCP_KEEPCNT, &keepcnt, sizeof(keepcnt));
+
     g_client_fds[slot] = fd;
+    g_client_stall_cnt[slot] = 0;
     ntrip_caster_update_status();
     ESP_LOGI(TAG, "Client connected to /" NTRIP_CASTER_MOUNTPOINT " (fd=%d, v%d)", fd, is_v2 ? 2 : 1);
 }
@@ -269,6 +281,7 @@ static void ntrip_caster_check_clients(void)
             ESP_LOGI(TAG, "Client disconnected (fd=%d)", fd);
             close(fd);
             g_client_fds[i] = -1;
+            g_client_stall_cnt[i] = 0;
             changed = true;
         }
     }
@@ -301,11 +314,24 @@ static void ntrip_caster_broadcast(const uint8_t* data, size_t len)
         int sent = send(fd, data, len, 0);
         if (sent < 0)
         {
-            if (errno != EAGAIN && errno != EWOULDBLOCK)
+            if (errno == EAGAIN || errno == EWOULDBLOCK)
+            {
+                g_client_stall_cnt[i]++;
+                if (g_client_stall_cnt[i] >= NTRIP_CASTER_MAX_STALL_COUNT)
+                {
+                    ESP_LOGW(TAG, "Client stalled, closing (fd=%d)", fd);
+                    close(fd);
+                    g_client_fds[i] = -1;
+                    g_client_stall_cnt[i] = 0;
+                    changed = true;
+                }
+            }
+            else
             {
                 ESP_LOGW(TAG, "Send failed, closing client (fd=%d, errno=%d)", fd, errno);
                 close(fd);
                 g_client_fds[i] = -1;
+                g_client_stall_cnt[i] = 0;
                 changed = true;
             }
         }
@@ -315,10 +341,12 @@ static void ntrip_caster_broadcast(const uint8_t* data, size_t len)
             ESP_LOGW(TAG, "Partial send (%d/%zu), closing slow client (fd=%d)", sent, len, fd);
             close(fd);
             g_client_fds[i] = -1;
+            g_client_stall_cnt[i] = 0;
             changed = true;
         }
         else
         {
+            g_client_stall_cnt[i] = 0;
             total_sent += sent;
         }
     }
@@ -400,6 +428,7 @@ esp_err_t ntrip_caster_init(void)
     for (size_t i = 0; i < NTRIP_CASTER_MAX_CLIENTS; i++)
     {
         g_client_fds[i] = -1;
+        g_client_stall_cnt[i] = 0;
     }
 
     // Create a non-blocking TCP listening socket on port 2101 for all network interfaces (SoftAP + STA)
