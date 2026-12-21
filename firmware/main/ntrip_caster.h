@@ -18,7 +18,7 @@
 #define NTRIP_CASTER_KEEPALIVE_IDLE_S     10
 #define NTRIP_CASTER_KEEPALIVE_INTERVAL_S 5
 #define NTRIP_CASTER_KEEPALIVE_COUNT      3
-#define NTRIP_CASTER_MAX_STALL_COUNT      40
+#define NTRIP_CASTER_NO_PROGRESS_TIMEOUT_MS 10000
 
 esp_err_t ntrip_caster_init(void);
 void ntrip_caster_start(void);

@@ -42,6 +42,9 @@ static char g_http_rx_buf[NTRIP_RX_BUF_SIZE];
 static char g_query_line_buf[NTRIP_LINE_BUF_SIZE];
 static char g_mntpoints_json[NTRIP_JSON_BUF_SIZE];
 
+// UART2 TX stall timer, accessed only by the stream task
+static TickType_t g_uart_stall_start_ticks;
+
 static void ntrip_base64_encode(const uint8_t* src, size_t src_len, char* dst, size_t dst_size)
 {
     static const char b64_table[] = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
@@ -196,6 +199,85 @@ static bool ntrip_take_gga(char* out_buf, size_t out_len, bool force_if_present)
     }
     taskEXIT_CRITICAL(&g_ntrip_mux);
     return taken;
+}
+
+static bool ntrip_send_gga(int sock, const char* gga)
+{
+    size_t len = strlen(gga);
+    size_t offset = 0;
+
+    while (offset < len && !g_stream_stop)
+    {
+        int sent = send(sock, gga + offset, len - offset, 0);
+        if (sent > 0)
+        {
+            offset += (size_t)sent;
+            continue;
+        }
+        if (sent < 0 && errno == EINTR)
+        {
+            continue;
+        }
+
+        ESP_LOGW(TAG, "Failed to send GGA (%zu/%zu, errno=%d)", offset, len, errno);
+        return false;
+    }
+
+    return !g_stream_stop;
+}
+
+// Write RTCM3 bytes directly to the UART2 FIFO with a short bound. Nothing is
+// queued or resent: bytes that do not fit before the timeout are dropped.
+static bool ntrip_forward_rtcm(const char* data, size_t len)
+{
+    if (data == NULL || len == 0)
+    {
+        return true;
+    }
+
+    size_t offset = 0;
+    TickType_t last_write_ticks = xTaskGetTickCount();
+
+    while (offset < len && !g_stream_stop)
+    {
+        int written = uart_tx_chars(UART2_PORT, data + offset, (uint32_t)(len - offset));
+        if (written > 0)
+        {
+            offset += (size_t)written;
+            last_write_ticks = xTaskGetTickCount();
+            g_uart_stall_start_ticks = 0;
+            continue;
+        }
+
+        if (written < 0)
+        {
+            ESP_LOGE(TAG, "UART2 write error");
+            return false;
+        }
+
+        TickType_t now = xTaskGetTickCount();
+        if (g_uart_stall_start_ticks == 0)
+        {
+            g_uart_stall_start_ticks = now;
+        }
+
+        if (pdTICKS_TO_MS(now - last_write_ticks) < NTRIP_UART_WRITE_TIMEOUT_MS)
+        {
+            vTaskDelay(1);
+            continue;
+        }
+
+        if (pdTICKS_TO_MS(now - g_uart_stall_start_ticks) >= NTRIP_UART_NO_PROGRESS_TIMEOUT_MS)
+        {
+            ESP_LOGE(TAG, "No UART2 send progress for %d ms", NTRIP_UART_NO_PROGRESS_TIMEOUT_MS);
+            return false;
+        }
+
+        ESP_LOGW(TAG, "UART2 congested, dropping %zu RTCM bytes", len - offset);
+        return true;
+    }
+
+    return !g_stream_stop;
 }
 
 static void ntrip_gga_task(void* arg)
@@ -439,6 +521,14 @@ static void ntrip_stream_task(void* arg)
     };
     setsockopt(sock, SOL_SOCKET, SO_RCVTIMEO, &tv_handshake, sizeof(tv_handshake));
 
+    struct timeval tv_send = {
+        .tv_sec = NTRIP_STREAM_SEND_TIMEOUT_MS / 1000,
+        .tv_usec = (NTRIP_STREAM_SEND_TIMEOUT_MS % 1000) * 1000,
+    };
+    setsockopt(sock, SOL_SOCKET, SO_SNDTIMEO, &tv_send, sizeof(tv_send));
+
+    g_uart_stall_start_ticks = 0;
+
     char tx_gga[NTRIP_NMEA_BUF_SIZE];
     size_t hdr_len = 0;
     size_t payload_offset = 0;
@@ -454,7 +544,7 @@ static void ntrip_stream_task(void* arg)
             wait_sec++;
             if (ntrip_take_gga(tx_gga, sizeof(tx_gga), !gga_sent))
             {
-                if (send(sock, tx_gga, strlen(tx_gga), 0) < 0)
+                if (!ntrip_send_gga(sock, tx_gga))
                 {
                     ESP_LOGW(TAG, "Failed to send GGA during handshake");
                     goto cleanup;
@@ -547,8 +637,11 @@ static void ntrip_stream_task(void* arg)
     if (hdr_len > payload_offset)
     {
         size_t init_bytes = hdr_len - payload_offset;
-        uart_write_bytes(UART2_PORT, g_http_rx_buf + payload_offset, init_bytes);
         status_set_int(STT_NTRIP_RECEIVED_BYTES, (int32_t)init_bytes);
+        if (!ntrip_forward_rtcm(g_http_rx_buf + payload_offset, init_bytes))
+        {
+            goto cleanup;
+        }
     }
 
     // Use a short read timeout for low-latency RTCM forwarding and responsive disconnect
@@ -561,7 +654,7 @@ static void ntrip_stream_task(void* arg)
     // Send GGA immediately after receiving 200 OK if not already sent during handshake
     if (!gga_sent && ntrip_take_gga(tx_gga, sizeof(tx_gga), true))
     {
-        if (send(sock, tx_gga, strlen(tx_gga), 0) < 0)
+        if (!ntrip_send_gga(sock, tx_gga))
         {
             ESP_LOGW(TAG, "Failed to send initial GGA to caster");
             goto cleanup;
@@ -581,7 +674,7 @@ static void ntrip_stream_task(void* arg)
         if (ntrip_take_gga(tx_gga, sizeof(tx_gga), force_gga))
         {
             gga_ticks = 0;
-            if (send(sock, tx_gga, strlen(tx_gga), 0) < 0)
+            if (!ntrip_send_gga(sock, tx_gga))
             {
                 ESP_LOGW(TAG, "Failed to send updated GGA to caster");
                 break;
@@ -593,9 +686,12 @@ static void ntrip_stream_task(void* arg)
         if (bytes_read > 0)
         {
             idle_ticks = 0;
-            uart_write_bytes(UART2_PORT, g_http_rx_buf, (size_t)bytes_read);
             int64_t next = (int64_t)status_get_int(STT_NTRIP_RECEIVED_BYTES) + bytes_read;
             status_set_int(STT_NTRIP_RECEIVED_BYTES, (next > INT32_MAX) ? INT32_MAX : (int32_t)next);
+            if (!ntrip_forward_rtcm(g_http_rx_buf, (size_t)bytes_read))
+            {
+                break;
+            }
         }
         else if (bytes_read < 0 && (errno == EAGAIN || errno == EWOULDBLOCK))
         {

@@ -26,7 +26,7 @@ static const char* TAG = "ntrip_caster";
 // Non-blocking TCP listening socket and active client socket table (-1 = empty slot)
 static int g_listen_fd = -1;
 static int g_client_fds[NTRIP_CASTER_MAX_CLIENTS];
-static uint8_t g_client_stall_cnt[NTRIP_CASTER_MAX_CLIENTS];
+static TickType_t g_client_last_progress_ticks[NTRIP_CASTER_MAX_CLIENTS];
 
 // Task handle and state flags:
 // - g_caster_active: requested state (true in BASE mode, false in ROVER/PPP mode)
@@ -66,7 +66,6 @@ static void ntrip_caster_close_all_clients(void)
         {
             close(g_client_fds[i]);
             g_client_fds[i] = -1;
-            g_client_stall_cnt[i] = 0;
         }
     }
     ntrip_caster_update_status();
@@ -257,7 +256,7 @@ static void ntrip_caster_accept_clients(void)
     setsockopt(fd, IPPROTO_TCP, TCP_KEEPCNT, &keepcnt, sizeof(keepcnt));
 
     g_client_fds[slot] = fd;
-    g_client_stall_cnt[slot] = 0;
+    g_client_last_progress_ticks[slot] = xTaskGetTickCount();
     ntrip_caster_update_status();
     ESP_LOGI(TAG, "Client connected to /" NTRIP_CASTER_MOUNTPOINT " (fd=%d, v%d)", fd, is_v2 ? 2 : 1);
 }
@@ -281,7 +280,7 @@ static void ntrip_caster_check_clients(void)
             ESP_LOGI(TAG, "Client disconnected (fd=%d)", fd);
             close(fd);
             g_client_fds[i] = -1;
-            g_client_stall_cnt[i] = 0;
+            g_client_last_progress_ticks[i] = 0;
             changed = true;
         }
     }
@@ -301,8 +300,10 @@ static void ntrip_caster_broadcast(const uint8_t* data, size_t len)
 
     bool changed = false;
     int32_t total_sent = 0;
+    TickType_t now_ticks = xTaskGetTickCount();
 
-    // Broadcast raw RTCM3 bytes to all connected clients
+    // Broadcast the current RTCM3 bytes once. Nothing is queued or resent:
+    // a failed or partial write drops the remaining bytes for that client.
     for (size_t i = 0; i < NTRIP_CASTER_MAX_CLIENTS; i++)
     {
         int fd = g_client_fds[i];
@@ -311,44 +312,34 @@ static void ntrip_caster_broadcast(const uint8_t* data, size_t len)
             continue;
         }
 
-        int sent = send(fd, data, len, 0);
-        if (sent < 0)
+        ssize_t sent = send(fd, data, len, MSG_DONTWAIT);
+        if (sent > 0)
         {
-            if (errno == EAGAIN || errno == EWOULDBLOCK)
+            // Any accepted bytes count as progress; the unsent remainder is discarded.
+            g_client_last_progress_ticks[i] = now_ticks;
+            total_sent += (int32_t)sent;
+            continue;
+        }
+
+        if (sent == 0 || (sent < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)))
+        {
+            if (pdTICKS_TO_MS(now_ticks - g_client_last_progress_ticks[i]) >= NTRIP_CASTER_NO_PROGRESS_TIMEOUT_MS)
             {
-                g_client_stall_cnt[i]++;
-                if (g_client_stall_cnt[i] >= NTRIP_CASTER_MAX_STALL_COUNT)
-                {
-                    ESP_LOGW(TAG, "Client stalled, closing (fd=%d)", fd);
-                    close(fd);
-                    g_client_fds[i] = -1;
-                    g_client_stall_cnt[i] = 0;
-                    changed = true;
-                }
-            }
-            else
-            {
-                ESP_LOGW(TAG, "Send failed, closing client (fd=%d, errno=%d)", fd, errno);
+                ESP_LOGW(TAG, "Client made no send progress for %d ms, closing (fd=%d)",
+                         NTRIP_CASTER_NO_PROGRESS_TIMEOUT_MS, fd);
                 close(fd);
                 g_client_fds[i] = -1;
-                g_client_stall_cnt[i] = 0;
+                g_client_last_progress_ticks[i] = 0;
                 changed = true;
             }
+            continue;
         }
-        else if ((size_t)sent != len)
-        {
-            // Close slow or stalled client on partial write to avoid sending corrupted RTCM3 frames
-            ESP_LOGW(TAG, "Partial send (%d/%zu), closing slow client (fd=%d)", sent, len, fd);
-            close(fd);
-            g_client_fds[i] = -1;
-            g_client_stall_cnt[i] = 0;
-            changed = true;
-        }
-        else
-        {
-            g_client_stall_cnt[i] = 0;
-            total_sent += sent;
-        }
+
+        ESP_LOGW(TAG, "Send failed, closing client (fd=%d, errno=%d)", fd, errno);
+        close(fd);
+        g_client_fds[i] = -1;
+        g_client_last_progress_ticks[i] = 0;
+        changed = true;
     }
 
     if (total_sent > 0)
@@ -428,7 +419,7 @@ esp_err_t ntrip_caster_init(void)
     for (size_t i = 0; i < NTRIP_CASTER_MAX_CLIENTS; i++)
     {
         g_client_fds[i] = -1;
-        g_client_stall_cnt[i] = 0;
+        g_client_last_progress_ticks[i] = 0;
     }
 
     // Create a non-blocking TCP listening socket on port 2101 for all network interfaces (SoftAP + STA)
