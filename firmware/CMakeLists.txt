@@ -10,6 +10,6 @@ execute_process(
 )
 
 project(gnss_station
-    VERSION 4.1
+    VERSION 4.1.2
     DESCRIPTION "GNSS Station"
 )

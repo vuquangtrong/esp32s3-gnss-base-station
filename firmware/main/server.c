@@ -963,7 +963,11 @@ static esp_err_t server_handle_static_get(httpd_req_t* req)
     if (uri_len == 0 || (uri_len == 1 && uri[0] == '/') || (uri_len == sizeof("/index.html") - 1 && strncmp(uri, "/index.html", uri_len) == 0))
     {
         snprintf(filepath, sizeof(filepath), "%s/index.html", WWW_BASE_PATH);
-        goto serve_file;  // do not cache index files to force load them
+        // Explicitly prevent browsers and proxies from caching index.html
+        httpd_resp_set_hdr(req, "Cache-Control", "no-store, no-cache, must-revalidate, max-age=0");
+        httpd_resp_set_hdr(req, "Pragma", "no-cache");
+        httpd_resp_set_hdr(req, "Expires", "0");
+        goto serve_file;
     }
     else
     {
