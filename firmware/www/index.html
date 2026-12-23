@@ -211,8 +211,8 @@
         <label>Điểm phát</label>
         <div class="grid" style="grid-template-columns: 2fr 1fr; align-items: baseline">
           <input required x-model="config.ntrip_mntpoint" list="ntrip_mntpoint_list" autocomplete="off"
-            :placeholder="prev_mntpoint" @focus="onMntpointFocus($el)" @click="onMntpointFocus($el)"
-            @blur="onMntpointBlur($el)" />
+            :placeholder="prev_mntpoint" @focus="onMntpointFocus($event.target)"
+            @click="onMntpointFocus($event.target)" @blur="onMntpointBlur($event.target)" />
           <datalist id="ntrip_mntpoint_list">
             <template x-for="(mp, idx) in ntrip_mntpoint_list" :key="idx">
               <option :value="mp" x-text="mp"></option>
@@ -568,6 +568,14 @@
           el.type !== "reset" && el.type !== "file";
       }
 
+      function finishComposition(el) {
+        if (!isTextInput(el) || !el.__alpineComposing) return;
+        el.__alpineComposing = false;
+        var ev = document.createEvent("Event");
+        ev.initEvent("input", true, true);
+        el.dispatchEvent(ev);
+      }
+
       document.addEventListener("compositionstart", function (e) {
         if (isTextInput(e.target)) {
           e.target.__alpineComposing = true;
@@ -575,12 +583,11 @@
       }, true);
 
       document.addEventListener("compositionend", function (e) {
-        var el = e.target;
-        if (!isTextInput(el) || !el.__alpineComposing) return;
-        el.__alpineComposing = false;
-        var ev = document.createEvent("Event");
-        ev.initEvent("input", true, true);
-        el.dispatchEvent(ev);
+        finishComposition(e.target);
+      }, true);
+
+      document.addEventListener("blur", function (e) {
+        finishComposition(e.target);
       }, true);
 
       document.addEventListener("input", function (e) {

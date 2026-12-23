@@ -203,6 +203,11 @@ static bool ntrip_take_gga(char* out_buf, size_t out_len, bool force_if_present)
 
 static bool ntrip_send_gga(int sock, const char* gga)
 {
+    if (sock < 0 || gga == NULL)
+    {
+        return false;
+    }
+
     size_t len = strlen(gga);
     size_t offset = 0;
 

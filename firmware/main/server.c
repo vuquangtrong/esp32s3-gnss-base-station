@@ -785,7 +785,7 @@ static void server_ws_broadcast_work(void* arg)
         for (size_t i = 0; i < fds; i++)
         {
             int fd = client_fds[i];
-            if (fd < 0 || httpd_ws_get_fd_info(g_server, fd) != HTTPD_WS_CLIENT_WEBSOCKET)
+            if (fd < 0 || fd >= FD_SETSIZE || httpd_ws_get_fd_info(g_server, fd) != HTTPD_WS_CLIENT_WEBSOCKET)
             {
                 continue;
             }
@@ -1067,6 +1067,7 @@ esp_err_t server_init(void)
     config.max_open_sockets = SERVER_MAX_OPEN_SOCKETS;
     config.max_uri_handlers = 16;
     config.lru_purge_enable = true;
+    config.send_wait_timeout = SERVER_SEND_TIMEOUT_S;
     config.keep_alive_enable = true;
     config.keep_alive_idle = SERVER_KEEP_ALIVE_IDLE_S;
     config.keep_alive_interval = SERVER_KEEP_ALIVE_INTERVAL_S;

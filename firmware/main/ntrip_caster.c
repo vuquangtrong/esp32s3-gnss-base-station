@@ -66,6 +66,7 @@ static void ntrip_caster_close_all_clients(void)
         {
             close(g_client_fds[i]);
             g_client_fds[i] = -1;
+            g_client_last_progress_ticks[i] = 0;
         }
     }
     ntrip_caster_update_status();
