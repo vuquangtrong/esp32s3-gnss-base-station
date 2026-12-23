@@ -37,13 +37,29 @@ static TaskHandle_t g_stream_task_handle = NULL;
 static volatile bool g_stream_stop = false;
 static bool g_caster_busy = false;
 static ntrip_client_cfg_t g_stream_cfg;
+// Static buffers for NTRIP stream task
 static char g_http_req_buf[NTRIP_REQ_BUF_SIZE];
 static char g_http_rx_buf[NTRIP_RX_BUF_SIZE];
 static char g_query_line_buf[NTRIP_LINE_BUF_SIZE];
 static char g_mntpoints_json[NTRIP_JSON_BUF_SIZE];
 
-// UART2 TX stall timer, accessed only by the stream task
-static TickType_t g_uart_stall_start_ticks;
+typedef enum
+{
+    NTRIP_CHUNK_SIZE = 0,
+    NTRIP_CHUNK_SIZE_EXT,
+    NTRIP_CHUNK_SIZE_LF,
+    NTRIP_CHUNK_DATA,
+    NTRIP_CHUNK_DATA_CR,
+    NTRIP_CHUNK_DATA_LF,
+    NTRIP_CHUNK_DONE,
+} ntrip_chunk_state_t;
+
+typedef struct
+{
+    ntrip_chunk_state_t state;
+    size_t remaining;
+    bool has_digits;
+} ntrip_chunk_decoder_t;
 
 static void ntrip_base64_encode(const uint8_t* src, size_t src_len, char* dst, size_t dst_size)
 {
@@ -231,8 +247,7 @@ static bool ntrip_send_gga(int sock, const char* gga)
     return !g_stream_stop;
 }
 
-// Write RTCM3 bytes directly to the UART2 FIFO with a short bound. Nothing is
-// queued or resent: bytes that do not fit before the timeout are dropped.
+// Write all RTCM3 bytes to the UART2 TX ring buffer without dropping mid-frame bytes.
 static bool ntrip_forward_rtcm(const char* data, size_t len)
 {
     if (data == NULL || len == 0)
@@ -241,16 +256,12 @@ static bool ntrip_forward_rtcm(const char* data, size_t len)
     }
 
     size_t offset = 0;
-    TickType_t last_write_ticks = xTaskGetTickCount();
-
     while (offset < len && !g_stream_stop)
     {
-        int written = uart_tx_chars(UART2_PORT, data + offset, (uint32_t)(len - offset));
+        int written = uart_write_bytes(UART2_PORT, data + offset, len - offset);
         if (written > 0)
         {
             offset += (size_t)written;
-            last_write_ticks = xTaskGetTickCount();
-            g_uart_stall_start_ticks = 0;
             continue;
         }
 
@@ -260,26 +271,217 @@ static bool ntrip_forward_rtcm(const char* data, size_t len)
             return false;
         }
 
-        TickType_t now = xTaskGetTickCount();
-        if (g_uart_stall_start_ticks == 0)
+        vTaskDelay(1);
+    }
+
+    return !g_stream_stop;
+}
+
+static void ntrip_add_received_bytes(size_t count)
+{
+    if (count == 0)
+    {
+        return;
+    }
+
+    int64_t next = (int64_t)status_get_int(STT_NTRIP_RECEIVED_BYTES) + (int64_t)count;
+    status_set_int(STT_NTRIP_RECEIVED_BYTES, (next > INT32_MAX) ? INT32_MAX : (int32_t)next);
+}
+
+static bool ntrip_has_chunked_encoding(const char* headers, size_t headers_len)
+{
+    if (headers == NULL || headers_len == 0)
+    {
+        return false;
+    }
+
+    const char* p = headers;
+    const char* end = headers + headers_len;
+
+    while (p < end)
+    {
+        const char* line_end = memchr(p, '\n', (size_t)(end - p));
+        size_t line_len = (line_end != NULL) ? (size_t)(line_end - p) : (size_t)(end - p);
+        if (line_len > 0 && p[line_len - 1] == '\r')
         {
-            g_uart_stall_start_ticks = now;
+            line_len--;
         }
 
-        if (pdTICKS_TO_MS(now - last_write_ticks) < NTRIP_UART_WRITE_TIMEOUT_MS)
+        if (line_len >= 18 && strncasecmp(p, "Transfer-Encoding:", 18) == 0)
         {
-            vTaskDelay(1);
-            continue;
+            const char* val = p + 18;
+            size_t val_len = line_len - 18;
+            for (size_t i = 0; i + 7 <= val_len; i++)
+            {
+                if (strncasecmp(val + i, "chunked", 7) == 0)
+                {
+                    return true;
+                }
+            }
         }
 
-        if (pdTICKS_TO_MS(now - g_uart_stall_start_ticks) >= NTRIP_UART_NO_PROGRESS_TIMEOUT_MS)
+        if (line_end == NULL)
         {
-            ESP_LOGE(TAG, "No UART2 send progress for %d ms", NTRIP_UART_NO_PROGRESS_TIMEOUT_MS);
-            return false;
+            break;
         }
+        p = line_end + 1;
+    }
 
-        ESP_LOGW(TAG, "UART2 congested, dropping %zu RTCM bytes", len - offset);
+    return false;
+}
+
+static int ntrip_hex_val(char c)
+{
+    if (c >= '0' && c <= '9')
+    {
+        return c - '0';
+    }
+    if (c >= 'a' && c <= 'f')
+    {
+        return 10 + (c - 'a');
+    }
+    if (c >= 'A' && c <= 'F')
+    {
+        return 10 + (c - 'A');
+    }
+    return -1;
+}
+
+static bool ntrip_forward_payload(const char* data, size_t len, bool is_chunked, ntrip_chunk_decoder_t* decoder, bool* stream_eof)
+{
+    if (data == NULL || len == 0)
+    {
         return true;
+    }
+
+    if (!is_chunked)
+    {
+        ntrip_add_received_bytes(len);
+        return ntrip_forward_rtcm(data, len);
+    }
+
+    if (decoder == NULL || stream_eof == NULL)
+    {
+        return false;
+    }
+
+    size_t i = 0;
+    while (i < len && !g_stream_stop)
+    {
+        switch (decoder->state)
+        {
+            case NTRIP_CHUNK_SIZE:
+            {
+                int hex = ntrip_hex_val(data[i]);
+                if (hex >= 0)
+                {
+                    if (decoder->remaining > (SIZE_MAX >> 4))
+                    {
+                        ESP_LOGE(TAG, "HTTP chunk size overflow");
+                        return false;
+                    }
+                    decoder->remaining = (decoder->remaining << 4) | (size_t)hex;
+                    decoder->has_digits = true;
+                    i++;
+                }
+                else if (decoder->has_digits && (data[i] == ';' || data[i] == ' ' || data[i] == '\t'))
+                {
+                    decoder->state = NTRIP_CHUNK_SIZE_EXT;
+                    i++;
+                }
+                else if (decoder->has_digits && data[i] == '\r')
+                {
+                    decoder->state = NTRIP_CHUNK_SIZE_LF;
+                    i++;
+                }
+                else if (decoder->has_digits && data[i] == '\n')
+                {
+                    decoder->state = (decoder->remaining == 0) ? NTRIP_CHUNK_DONE : NTRIP_CHUNK_DATA;
+                    i++;
+                }
+                else
+                {
+                    ESP_LOGE(TAG, "Invalid HTTP chunk size byte: 0x%02x", (uint8_t)data[i]);
+                    return false;
+                }
+                break;
+            }
+            case NTRIP_CHUNK_SIZE_EXT:
+                if (data[i] == '\r')
+                {
+                    decoder->state = NTRIP_CHUNK_SIZE_LF;
+                }
+                else if (data[i] == '\n')
+                {
+                    decoder->state = (decoder->remaining == 0) ? NTRIP_CHUNK_DONE : NTRIP_CHUNK_DATA;
+                }
+                i++;
+                break;
+            case NTRIP_CHUNK_SIZE_LF:
+                if (data[i] != '\n')
+                {
+                    ESP_LOGE(TAG, "Invalid HTTP chunk header terminator");
+                    return false;
+                }
+                decoder->state = (decoder->remaining == 0) ? NTRIP_CHUNK_DONE : NTRIP_CHUNK_DATA;
+                i++;
+                break;
+            case NTRIP_CHUNK_DATA:
+            {
+                size_t avail = len - i;
+                size_t take = (decoder->remaining < avail) ? decoder->remaining : avail;
+                ntrip_add_received_bytes(take);
+                if (!ntrip_forward_rtcm(data + i, take))
+                {
+                    return false;
+                }
+                i += take;
+                decoder->remaining -= take;
+                if (decoder->remaining == 0)
+                {
+                    decoder->state = NTRIP_CHUNK_DATA_CR;
+                }
+                break;
+            }
+            case NTRIP_CHUNK_DATA_CR:
+                if (data[i] == '\r')
+                {
+                    decoder->state = NTRIP_CHUNK_DATA_LF;
+                    i++;
+                }
+                else if (data[i] == '\n')
+                {
+                    decoder->remaining = 0;
+                    decoder->has_digits = false;
+                    decoder->state = NTRIP_CHUNK_SIZE;
+                    i++;
+                }
+                else
+                {
+                    ESP_LOGE(TAG, "Invalid HTTP chunk data terminator");
+                    return false;
+                }
+                break;
+            case NTRIP_CHUNK_DATA_LF:
+                if (data[i] != '\n')
+                {
+                    ESP_LOGE(TAG, "Invalid HTTP chunk data LF");
+                    return false;
+                }
+                decoder->remaining = 0;
+                decoder->has_digits = false;
+                decoder->state = NTRIP_CHUNK_SIZE;
+                i++;
+                break;
+            case NTRIP_CHUNK_DONE:
+                *stream_eof = true;
+                return true;
+        }
+    }
+
+    if (decoder->state == NTRIP_CHUNK_DONE)
+    {
+        *stream_eof = true;
     }
 
     return !g_stream_stop;
@@ -532,12 +734,11 @@ static void ntrip_stream_task(void* arg)
     };
     setsockopt(sock, SOL_SOCKET, SO_SNDTIMEO, &tv_send, sizeof(tv_send));
 
-    g_uart_stall_start_ticks = 0;
-
     char tx_gga[NTRIP_NMEA_BUF_SIZE];
     size_t hdr_len = 0;
     size_t payload_offset = 0;
     bool connected = false;
+    bool is_chunked = false;
     bool gga_sent = false;
     uint32_t wait_sec = 0;
 
@@ -615,6 +816,7 @@ static void ntrip_stream_task(void* arg)
         char* hdr_end = strstr(g_http_rx_buf, "\r\n\r\n");
         if (hdr_end != NULL)
         {
+            is_chunked = ntrip_has_chunked_encoding(g_http_rx_buf, (size_t)(hdr_end - g_http_rx_buf));
             payload_offset = (size_t)(hdr_end - g_http_rx_buf + 4);
             connected = true;
             break;
@@ -622,6 +824,7 @@ static void ntrip_stream_task(void* arg)
         hdr_end = strstr(g_http_rx_buf, "\n\n");
         if (hdr_end != NULL)
         {
+            is_chunked = ntrip_has_chunked_encoding(g_http_rx_buf, (size_t)(hdr_end - g_http_rx_buf));
             payload_offset = (size_t)(hdr_end - g_http_rx_buf + 2);
             connected = true;
             break;
@@ -634,16 +837,22 @@ static void ntrip_stream_task(void* arg)
         goto cleanup;
     }
 
-    ESP_LOGI(TAG, "Connected to caster %s:%u/%s", g_stream_cfg.server, (unsigned)g_stream_cfg.port, g_stream_cfg.mntpoint);
+    ESP_LOGI(TAG, "Connected to caster %s:%u/%s (chunked=%d)", g_stream_cfg.server, (unsigned)g_stream_cfg.port, g_stream_cfg.mntpoint, is_chunked ? 1 : 0);
     status_set_int(STT_NTRIP_CLIENT_STATUS, CONN_CONNECTED);
     status_set_int(STT_NTRIP_RECEIVED_BYTES, 0);
+
+    ntrip_chunk_decoder_t chunk_decoder = {
+        .state = NTRIP_CHUNK_SIZE,
+        .remaining = 0,
+        .has_digits = false,
+    };
+    bool stream_eof = false;
 
     // Forward any trailing RTCM bytes already received in the handshake packet
     if (hdr_len > payload_offset)
     {
         size_t init_bytes = hdr_len - payload_offset;
-        status_set_int(STT_NTRIP_RECEIVED_BYTES, (int32_t)init_bytes);
-        if (!ntrip_forward_rtcm(g_http_rx_buf + payload_offset, init_bytes))
+        if (!ntrip_forward_payload(g_http_rx_buf + payload_offset, init_bytes, is_chunked, &chunk_decoder, &stream_eof) || stream_eof)
         {
             goto cleanup;
         }
@@ -691,10 +900,13 @@ static void ntrip_stream_task(void* arg)
         if (bytes_read > 0)
         {
             idle_ticks = 0;
-            int64_t next = (int64_t)status_get_int(STT_NTRIP_RECEIVED_BYTES) + bytes_read;
-            status_set_int(STT_NTRIP_RECEIVED_BYTES, (next > INT32_MAX) ? INT32_MAX : (int32_t)next);
-            if (!ntrip_forward_rtcm(g_http_rx_buf, (size_t)bytes_read))
+            if (!ntrip_forward_payload(g_http_rx_buf, (size_t)bytes_read, is_chunked, &chunk_decoder, &stream_eof))
             {
+                break;
+            }
+            if (stream_eof)
+            {
+                ESP_LOGI(TAG, "Caster ended chunked stream");
                 break;
             }
         }

@@ -21,12 +21,43 @@
 #include "status.h"
 #include "uart.h"
 
+#define RTCM3_PREAMBLE     0xD3U
+#define RTCM3_HEADER_LEN   3U
+#define RTCM3_CRC_LEN      3U
+#define RTCM3_MIN_FRAME    (RTCM3_HEADER_LEN + RTCM3_CRC_LEN)
+#define RTCM3_MAX_PAYLOAD  1023U
+#define RTCM3_MAX_FRAME    (RTCM3_HEADER_LEN + RTCM3_MAX_PAYLOAD + RTCM3_CRC_LEN)
+#define RTCM3_CRC24Q_POLY  0x1864CFBU
+
+typedef struct
+{
+    int fd;
+    TickType_t last_progress_ticks;
+    uint8_t tx_buf[NTRIP_CASTER_CLIENT_TX_BUF_SIZE];
+    size_t tx_len;
+    size_t tx_sent;
+} ntrip_caster_client_t;
+
+typedef struct
+{
+    int fd;
+    TickType_t start_ticks;
+    size_t req_len;
+    char req_buf[NTRIP_CASTER_REQ_BUF_SIZE];
+    bool sending_resp;
+    bool is_stream;
+    bool is_v2;
+    size_t resp_len;
+    size_t resp_sent;
+    char resp_buf[NTRIP_CASTER_RESP_BUF_SIZE];
+} ntrip_pending_client_t;
+
 static const char* TAG = "ntrip_caster";
 
-// Non-blocking TCP listening socket and active client socket table (-1 = empty slot)
+// Non-blocking TCP listening socket, active streaming clients, and pending handshakes
 static int g_listen_fd = -1;
-static int g_client_fds[NTRIP_CASTER_MAX_CLIENTS];
-static TickType_t g_client_last_progress_ticks[NTRIP_CASTER_MAX_CLIENTS];
+static ntrip_caster_client_t g_clients[NTRIP_CASTER_MAX_CLIENTS];
+static ntrip_pending_client_t g_pending_clients[NTRIP_CASTER_MAX_PENDING];
 
 // Task handle and state flags:
 // - g_caster_active: requested state (true in BASE mode, false in ROVER/PPP mode)
@@ -37,17 +68,74 @@ static volatile bool g_caster_running = false;
 
 // Pre-allocated static buffers for UART2 RTCM3 data and NTRIP HTTP handshakes
 static uint8_t g_uart_buf[NTRIP_CASTER_UART_BUF_SIZE];
-static char g_req_buf[NTRIP_CASTER_REQ_BUF_SIZE];
-static char g_resp_buf[NTRIP_CASTER_RESP_BUF_SIZE];
+static uint8_t g_rtcm_buf[NTRIP_CASTER_RTCM_BUF_SIZE];
+static size_t g_rtcm_len = 0;
+static char g_drain_buf[256];
 static char g_str_buf[NTRIP_CASTER_RESP_BUF_SIZE];
 static char g_station_id_buf[CFG_VALUE_LENGTH_MAX];
+
+static uint32_t rtcm3_crc24q(const uint8_t* data, size_t len)
+{
+    uint32_t crc = 0;
+    for (size_t i = 0; i < len; i++)
+    {
+        crc ^= ((uint32_t)data[i] << 16);
+        for (uint8_t bit = 0; bit < 8; bit++)
+        {
+            crc <<= 1;
+            if ((crc & 0x1000000U) != 0)
+            {
+                crc ^= RTCM3_CRC24Q_POLY;
+            }
+        }
+    }
+    return crc & 0xFFFFFFU;
+}
+
+static void ntrip_caster_reset_client(ntrip_caster_client_t* client)
+{
+    client->fd = -1;
+    client->last_progress_ticks = 0;
+    client->tx_len = 0;
+    client->tx_sent = 0;
+}
+
+static void ntrip_caster_reset_pending(ntrip_pending_client_t* pending)
+{
+    pending->fd = -1;
+    pending->start_ticks = 0;
+    pending->req_len = 0;
+    pending->sending_resp = false;
+    pending->is_stream = false;
+    pending->is_v2 = false;
+    pending->resp_len = 0;
+    pending->resp_sent = 0;
+}
+
+static void ntrip_caster_close_client(ntrip_caster_client_t* client)
+{
+    if (client->fd >= 0)
+    {
+        close(client->fd);
+    }
+    ntrip_caster_reset_client(client);
+}
+
+static void ntrip_caster_close_pending(ntrip_pending_client_t* pending)
+{
+    if (pending->fd >= 0)
+    {
+        close(pending->fd);
+    }
+    ntrip_caster_reset_pending(pending);
+}
 
 static void ntrip_caster_update_status(void)
 {
     int32_t count = 0;
     for (size_t i = 0; i < NTRIP_CASTER_MAX_CLIENTS; i++)
     {
-        if (g_client_fds[i] >= 0)
+        if (g_clients[i].fd >= 0)
         {
             count++;
         }
@@ -58,18 +146,40 @@ static void ntrip_caster_update_status(void)
     status_set_int(STT_NTRIP_SERVER_STATUS, (count > 0) ? CONN_CONNECTED : CONN_DISCONNECTED);
 }
 
+static void ntrip_caster_add_sent_bytes(int32_t count)
+{
+    if (count <= 0)
+    {
+        return;
+    }
+
+    int64_t next = (int64_t)status_get_int(STT_NTRIP_SENT_BYTES) + count;
+    status_set_int(STT_NTRIP_SENT_BYTES, (next > INT32_MAX) ? INT32_MAX : (int32_t)next);
+}
+
 static void ntrip_caster_close_all_clients(void)
 {
     for (size_t i = 0; i < NTRIP_CASTER_MAX_CLIENTS; i++)
     {
-        if (g_client_fds[i] >= 0)
-        {
-            close(g_client_fds[i]);
-            g_client_fds[i] = -1;
-            g_client_last_progress_ticks[i] = 0;
-        }
+        ntrip_caster_close_client(&g_clients[i]);
+    }
+    for (size_t i = 0; i < NTRIP_CASTER_MAX_PENDING; i++)
+    {
+        ntrip_caster_close_pending(&g_pending_clients[i]);
     }
     ntrip_caster_update_status();
+}
+
+static int ntrip_caster_find_free_client_slot(void)
+{
+    for (size_t i = 0; i < NTRIP_CASTER_MAX_CLIENTS; i++)
+    {
+        if (g_clients[i].fd < 0)
+        {
+            return (int)i;
+        }
+    }
+    return -1;
 }
 
 static const char* ntrip_caster_station_id(void)
@@ -97,8 +207,13 @@ static const char* ntrip_caster_station_id(void)
     return (out > 0) ? g_station_id_buf : NTRIP_CASTER_MOUNTPOINT;
 }
 
-static void ntrip_caster_send_sourcetable(int fd, bool is_v2)
+static size_t ntrip_caster_format_sourcetable(char* out_buf, size_t out_size, bool is_v2)
 {
+    if (out_buf == NULL || out_size == 0)
+    {
+        return 0;
+    }
+
     const char* station_id = ntrip_caster_station_id();
     const char* lat = config_get(CFG_BASE_LAT);
     const char* lon = config_get(CFG_BASE_LON);
@@ -116,150 +231,254 @@ static void ntrip_caster_send_sourcetable(int fd, bool is_v2)
 
     if (body_len <= 0 || (size_t)body_len >= sizeof(g_str_buf))
     {
-        return;
+        return 0;
     }
 
     // NTRIP v2 uses HTTP/1.1 200 OK with gnss/sourcetable; NTRIP v1 uses SOURCETABLE 200 OK
-    int hdr_len = 0;
+    int total_len = 0;
     if (is_v2)
     {
-        hdr_len = snprintf(
-            g_resp_buf, sizeof(g_resp_buf),
+        total_len = snprintf(
+            out_buf, out_size,
             "HTTP/1.1 200 OK\r\n"
             "Ntrip-Version: Ntrip/2.0\r\n"
             "Server: NTRIP Caster\r\n"
             "Content-Type: gnss/sourcetable\r\n"
             "Content-Length: %d\r\n"
             "Connection: close\r\n"
-            "\r\n",
-            body_len
+            "\r\n"
+            "%s",
+            body_len, g_str_buf
         );
     }
     else
     {
-        hdr_len = snprintf(
-            g_resp_buf, sizeof(g_resp_buf),
+        total_len = snprintf(
+            out_buf, out_size,
             "SOURCETABLE 200 OK\r\n"
             "Server: NTRIP Caster\r\n"
             "Content-Type: text/plain\r\n"
             "Content-Length: %d\r\n"
             "Connection: close\r\n"
-            "\r\n",
-            body_len
+            "\r\n"
+            "%s",
+            body_len, g_str_buf
         );
     }
 
-    if (hdr_len > 0 && (size_t)hdr_len < sizeof(g_resp_buf))
+    if (total_len <= 0 || (size_t)total_len >= out_size)
     {
-        send(fd, g_resp_buf, (size_t)hdr_len, 0);
-        send(fd, g_str_buf, (size_t)body_len, 0);
+        return 0;
     }
+
+    return (size_t)total_len;
 }
 
 static void ntrip_caster_accept_clients(void)
 {
-    struct sockaddr_in client_addr;
-    socklen_t addr_len = sizeof(client_addr);
-    int fd = accept(g_listen_fd, (struct sockaddr*)&client_addr, &addr_len);
-    if (fd < 0)
+    TickType_t now_ticks = xTaskGetTickCount();
+
+    while (1)
     {
-        return;
-    }
-
-    // Use a short blocking timeout during initial HTTP request handshake
-    struct timeval tv = {
-        .tv_sec = NTRIP_CASTER_RECV_TIMEOUT_MS / 1000,
-        .tv_usec = (NTRIP_CASTER_RECV_TIMEOUT_MS % 1000) * 1000,
-    };
-    setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
-    setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
-
-    int received = recv(fd, g_req_buf, sizeof(g_req_buf) - 1, 0);
-    if (received <= 0)
-    {
-        close(fd);
-        return;
-    }
-    g_req_buf[received] = '\0';
-
-    // Detect NTRIP v2 via header; default to NTRIP v1 otherwise
-    bool is_v2 = (strcasestr(g_req_buf, "Ntrip-Version: Ntrip/2.0") != NULL);
-    const char* mount_prefix = "GET /" NTRIP_CASTER_MOUNTPOINT;
-    size_t prefix_len = strlen(mount_prefix);
-
-    // Check if the client is requesting the "/BASE" stream or the sourcetable (e.g., "GET /")
-    bool is_base_mount = (strncmp(g_req_buf, mount_prefix, prefix_len) == 0) &&
-                         (g_req_buf[prefix_len] == ' ' || g_req_buf[prefix_len] == '\r' || g_req_buf[prefix_len] == '\n' || g_req_buf[prefix_len] == '?');
-
-    if (!is_base_mount)
-    {
-        ESP_LOGI(TAG, "Client requested sourcetable (v%d)", is_v2 ? 2 : 1);
-        ntrip_caster_send_sourcetable(fd, is_v2);
-        close(fd);
-        return;
-    }
-
-    // Skip Basic Auth validation on GET /BASE so older devices can connect with or without credentials.
-    // Find an available slot in the client table.
-    int slot = -1;
-    for (size_t i = 0; i < NTRIP_CASTER_MAX_CLIENTS; i++)
-    {
-        if (g_client_fds[i] < 0)
+        struct sockaddr_in client_addr;
+        socklen_t addr_len = sizeof(client_addr);
+        int fd = accept(g_listen_fd, (struct sockaddr*)&client_addr, &addr_len);
+        if (fd < 0)
         {
-            slot = (int)i;
             break;
+        }
+
+        int slot = -1;
+        for (size_t i = 0; i < NTRIP_CASTER_MAX_PENDING; i++)
+        {
+            if (g_pending_clients[i].fd < 0)
+            {
+                slot = (int)i;
+                break;
+            }
+        }
+
+        if (slot < 0)
+        {
+            ESP_LOGW(TAG, "Pending handshake table full, rejecting client");
+            close(fd);
+            continue;
+        }
+
+        int flags = fcntl(fd, F_GETFL, 0);
+        if (flags >= 0)
+        {
+            fcntl(fd, F_SETFL, flags | O_NONBLOCK);
+        }
+
+        int nodelay = 1;
+        setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &nodelay, sizeof(nodelay));
+
+        ntrip_caster_reset_pending(&g_pending_clients[slot]);
+        g_pending_clients[slot].fd = fd;
+        g_pending_clients[slot].start_ticks = now_ticks;
+    }
+}
+
+static void ntrip_caster_process_pending(void)
+{
+    TickType_t now_ticks = xTaskGetTickCount();
+    bool status_changed = false;
+
+    for (size_t i = 0; i < NTRIP_CASTER_MAX_PENDING; i++)
+    {
+        ntrip_pending_client_t* p = &g_pending_clients[i];
+        if (p->fd < 0)
+        {
+            continue;
+        }
+
+        if (pdTICKS_TO_MS(now_ticks - p->start_ticks) >= NTRIP_CASTER_RECV_TIMEOUT_MS)
+        {
+            ESP_LOGW(TAG, "Client handshake timed out, closing (fd=%d)", p->fd);
+            ntrip_caster_close_pending(p);
+            continue;
+        }
+
+        if (!p->sending_resp)
+        {
+            int r = recv(p->fd, p->req_buf + p->req_len, sizeof(p->req_buf) - 1 - p->req_len, MSG_DONTWAIT);
+            if (r == 0 || (r < 0 && errno != EAGAIN && errno != EWOULDBLOCK))
+            {
+                ntrip_caster_close_pending(p);
+                continue;
+            }
+            if (r < 0)
+            {
+                continue;
+            }
+
+            p->req_len += (size_t)r;
+            p->req_buf[p->req_len] = '\0';
+
+            bool hdr_complete = (strstr(p->req_buf, "\r\n\r\n") != NULL ||
+                                 strstr(p->req_buf, "\n\n") != NULL ||
+                                 p->req_len >= sizeof(p->req_buf) - 1);
+            if (!hdr_complete)
+            {
+                continue;
+            }
+
+            // Detect NTRIP v2 via header; default to NTRIP v1 otherwise
+            bool is_v2 = (strcasestr(p->req_buf, "Ntrip-Version: Ntrip/2.0") != NULL);
+            const char* mount_prefix = "GET /" NTRIP_CASTER_MOUNTPOINT;
+            size_t prefix_len = strlen(mount_prefix);
+
+            // Check if the client is requesting the "/BASE" stream or the sourcetable (e.g., "GET /")
+            bool is_base_mount = (strncmp(p->req_buf, mount_prefix, prefix_len) == 0) &&
+                                 (p->req_buf[prefix_len] == ' ' || p->req_buf[prefix_len] == '\r' ||
+                                  p->req_buf[prefix_len] == '\n' || p->req_buf[prefix_len] == '?');
+
+            if (!is_base_mount)
+            {
+                ESP_LOGI(TAG, "Client requested sourcetable (v%d)", is_v2 ? 2 : 1);
+                p->resp_len = ntrip_caster_format_sourcetable(p->resp_buf, sizeof(p->resp_buf), is_v2);
+                if (p->resp_len == 0)
+                {
+                    ntrip_caster_close_pending(p);
+                    continue;
+                }
+                p->resp_sent = 0;
+                p->is_stream = false;
+                p->is_v2 = is_v2;
+                p->sending_resp = true;
+            }
+            else
+            {
+                if (ntrip_caster_find_free_client_slot() < 0)
+                {
+                    ESP_LOGW(TAG, "Max clients reached, rejecting client");
+                    ntrip_caster_close_pending(p);
+                    continue;
+                }
+
+                // Send NTRIP v2 (HTTP/1.1 200 OK) or NTRIP v1 (ICY 200 OK) stream start response
+                const char* ok_resp = is_v2 ? "HTTP/1.1 200 OK\r\n"
+                                              "Ntrip-Version: Ntrip/2.0\r\n"
+                                              "Server: NTRIP Caster\r\n"
+                                              "Content-Type: gnss/data\r\n"
+                                              "Cache-Control: no-store, no-cache, max-age=0\r\n"
+                                              "Pragma: no-cache\r\n"
+                                              "Connection: close\r\n"
+                                              "\r\n"
+                                            : "ICY 200 OK\r\n\r\n";
+
+                p->resp_len = strlen(ok_resp);
+                if (p->resp_len >= sizeof(p->resp_buf))
+                {
+                    ntrip_caster_close_pending(p);
+                    continue;
+                }
+                memcpy(p->resp_buf, ok_resp, p->resp_len);
+                p->resp_sent = 0;
+                p->is_stream = true;
+                p->is_v2 = is_v2;
+                p->sending_resp = true;
+            }
+        }
+
+        if (p->sending_resp)
+        {
+            ssize_t sent = send(p->fd, p->resp_buf + p->resp_sent, p->resp_len - p->resp_sent, MSG_DONTWAIT);
+            if (sent > 0)
+            {
+                p->resp_sent += (size_t)sent;
+            }
+            else if (sent < 0 && errno != EAGAIN && errno != EWOULDBLOCK)
+            {
+                ntrip_caster_close_pending(p);
+                continue;
+            }
+
+            if (p->resp_sent < p->resp_len)
+            {
+                continue;
+            }
+
+            if (!p->is_stream)
+            {
+                ntrip_caster_close_pending(p);
+                continue;
+            }
+
+            int slot = ntrip_caster_find_free_client_slot();
+            if (slot < 0)
+            {
+                ESP_LOGW(TAG, "Max clients reached, rejecting client");
+                ntrip_caster_close_pending(p);
+                continue;
+            }
+
+            int fd = p->fd;
+            bool is_v2 = p->is_v2;
+            ntrip_caster_reset_pending(p);
+
+            int keepalive = 1;
+            int keepidle = NTRIP_CASTER_KEEPALIVE_IDLE_S;
+            int keepintvl = NTRIP_CASTER_KEEPALIVE_INTERVAL_S;
+            int keepcnt = NTRIP_CASTER_KEEPALIVE_COUNT;
+            setsockopt(fd, SOL_SOCKET, SO_KEEPALIVE, &keepalive, sizeof(keepalive));
+            setsockopt(fd, IPPROTO_TCP, TCP_KEEPIDLE, &keepidle, sizeof(keepidle));
+            setsockopt(fd, IPPROTO_TCP, TCP_KEEPINTVL, &keepintvl, sizeof(keepintvl));
+            setsockopt(fd, IPPROTO_TCP, TCP_KEEPCNT, &keepcnt, sizeof(keepcnt));
+
+            ntrip_caster_reset_client(&g_clients[slot]);
+            g_clients[slot].fd = fd;
+            g_clients[slot].last_progress_ticks = now_ticks;
+            status_changed = true;
+            ESP_LOGI(TAG, "Client connected to /" NTRIP_CASTER_MOUNTPOINT " (fd=%d, v%d)", fd, is_v2 ? 2 : 1);
         }
     }
 
-    if (slot < 0)
+    if (status_changed)
     {
-        ESP_LOGW(TAG, "Max clients reached, rejecting client");
-        close(fd);
-        return;
+        ntrip_caster_update_status();
     }
-
-    // Send NTRIP v2 (HTTP/1.1 200 OK) or NTRIP v1 (ICY 200 OK) stream start response
-    const char* ok_resp = is_v2 ? "HTTP/1.1 200 OK\r\n"
-                                  "Ntrip-Version: Ntrip/2.0\r\n"
-                                  "Server: NTRIP Caster\r\n"
-                                  "Content-Type: gnss/data\r\n"
-                                  "Cache-Control: no-store, no-cache, max-age=0\r\n"
-                                  "Pragma: no-cache\r\n"
-                                  "Connection: close\r\n"
-                                  "\r\n"
-                                : "ICY 200 OK\r\n\r\n";
-
-    size_t resp_len = strlen(ok_resp);
-    if (send(fd, ok_resp, resp_len, 0) != (int)resp_len)
-    {
-        close(fd);
-        return;
-    }
-
-    // Switch client socket to non-blocking mode and disable Nagle's algorithm (TCP_NODELAY)
-    // so RTCM3 packets are pushed immediately and a slow client never stalls other clients
-    int flags = fcntl(fd, F_GETFL, 0);
-    if (flags >= 0)
-    {
-        fcntl(fd, F_SETFL, flags | O_NONBLOCK);
-    }
-
-    int nodelay = 1;
-    setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &nodelay, sizeof(nodelay));
-
-    int keepalive = 1;
-    int keepidle = NTRIP_CASTER_KEEPALIVE_IDLE_S;
-    int keepintvl = NTRIP_CASTER_KEEPALIVE_INTERVAL_S;
-    int keepcnt = NTRIP_CASTER_KEEPALIVE_COUNT;
-    setsockopt(fd, SOL_SOCKET, SO_KEEPALIVE, &keepalive, sizeof(keepalive));
-    setsockopt(fd, IPPROTO_TCP, TCP_KEEPIDLE, &keepidle, sizeof(keepidle));
-    setsockopt(fd, IPPROTO_TCP, TCP_KEEPINTVL, &keepintvl, sizeof(keepintvl));
-    setsockopt(fd, IPPROTO_TCP, TCP_KEEPCNT, &keepcnt, sizeof(keepcnt));
-
-    g_client_fds[slot] = fd;
-    g_client_last_progress_ticks[slot] = xTaskGetTickCount();
-    ntrip_caster_update_status();
-    ESP_LOGI(TAG, "Client connected to /" NTRIP_CASTER_MOUNTPOINT " (fd=%d, v%d)", fd, is_v2 ? 2 : 1);
 }
 
 static void ntrip_caster_check_clients(void)
@@ -267,7 +486,7 @@ static void ntrip_caster_check_clients(void)
     bool changed = false;
     for (size_t i = 0; i < NTRIP_CASTER_MAX_CLIENTS; i++)
     {
-        int fd = g_client_fds[i];
+        int fd = g_clients[i].fd;
         if (fd < 0)
         {
             continue;
@@ -275,13 +494,11 @@ static void ntrip_caster_check_clients(void)
 
         // Drain any incoming data from the rover (such as periodic NMEA GGA sentences)
         // and detect if the client closed the TCP connection (recv == 0 or fatal error)
-        int r = recv(fd, g_req_buf, sizeof(g_req_buf), MSG_DONTWAIT);
+        int r = recv(fd, g_drain_buf, sizeof(g_drain_buf), MSG_DONTWAIT);
         if (r == 0 || (r < 0 && errno != EAGAIN && errno != EWOULDBLOCK))
         {
             ESP_LOGI(TAG, "Client disconnected (fd=%d)", fd);
-            close(fd);
-            g_client_fds[i] = -1;
-            g_client_last_progress_ticks[i] = 0;
+            ntrip_caster_close_client(&g_clients[i]);
             changed = true;
         }
     }
@@ -292,9 +509,69 @@ static void ntrip_caster_check_clients(void)
     }
 }
 
-static void ntrip_caster_broadcast(const uint8_t* data, size_t len)
+static bool ntrip_caster_flush_client(ntrip_caster_client_t* client, TickType_t now_ticks, int32_t* total_sent)
 {
-    if (data == NULL || len == 0)
+    if (client->fd < 0 || client->tx_sent >= client->tx_len)
+    {
+        return false;
+    }
+
+    ssize_t sent = send(client->fd, client->tx_buf + client->tx_sent, client->tx_len - client->tx_sent, MSG_DONTWAIT);
+    if (sent > 0)
+    {
+        client->tx_sent += (size_t)sent;
+        client->last_progress_ticks = now_ticks;
+        *total_sent += (int32_t)sent;
+
+        if (client->tx_sent >= client->tx_len)
+        {
+            client->tx_sent = 0;
+            client->tx_len = 0;
+        }
+        return false;
+    }
+
+    if (sent == 0 || (sent < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)))
+    {
+        if (pdTICKS_TO_MS(now_ticks - client->last_progress_ticks) >= NTRIP_CASTER_NO_PROGRESS_TIMEOUT_MS)
+        {
+            ESP_LOGW(TAG, "Client made no send progress for %d ms, closing (fd=%d)",
+                     NTRIP_CASTER_NO_PROGRESS_TIMEOUT_MS, client->fd);
+            ntrip_caster_close_client(client);
+            return true;
+        }
+        return false;
+    }
+
+    ESP_LOGW(TAG, "Send failed, closing client (fd=%d, errno=%d)", client->fd, errno);
+    ntrip_caster_close_client(client);
+    return true;
+}
+
+static void ntrip_caster_flush_all_clients(void)
+{
+    bool changed = false;
+    int32_t total_sent = 0;
+    TickType_t now_ticks = xTaskGetTickCount();
+
+    for (size_t i = 0; i < NTRIP_CASTER_MAX_CLIENTS; i++)
+    {
+        if (ntrip_caster_flush_client(&g_clients[i], now_ticks, &total_sent))
+        {
+            changed = true;
+        }
+    }
+
+    ntrip_caster_add_sent_bytes(total_sent);
+    if (changed)
+    {
+        ntrip_caster_update_status();
+    }
+}
+
+static void ntrip_caster_broadcast_frame(const uint8_t* frame, size_t frame_len)
+{
+    if (frame == NULL || frame_len == 0 || frame_len > NTRIP_CASTER_CLIENT_TX_BUF_SIZE)
     {
         return;
     }
@@ -303,55 +580,177 @@ static void ntrip_caster_broadcast(const uint8_t* data, size_t len)
     int32_t total_sent = 0;
     TickType_t now_ticks = xTaskGetTickCount();
 
-    // Broadcast the current RTCM3 bytes once. Nothing is queued or resent:
-    // a failed or partial write drops the remaining bytes for that client.
+    // Send complete RTCM3 frames only. If a send partially completes, buffer the
+    // exact remaining tail of that frame so no client ever receives a split frame.
+    // If a client is already congested before a new frame starts, drop the whole frame.
     for (size_t i = 0; i < NTRIP_CASTER_MAX_CLIENTS; i++)
     {
-        int fd = g_client_fds[i];
-        if (fd < 0)
+        ntrip_caster_client_t* c = &g_clients[i];
+        if (c->fd < 0)
         {
             continue;
         }
 
-        ssize_t sent = send(fd, data, len, MSG_DONTWAIT);
+        if (ntrip_caster_flush_client(c, now_ticks, &total_sent))
+        {
+            changed = true;
+            continue;
+        }
+
+        if (c->tx_sent < c->tx_len)
+        {
+            // Previous frame still has unsent tail bytes: compact and queue whole frame only if it fits
+            if (c->tx_sent > 0)
+            {
+                size_t pending = c->tx_len - c->tx_sent;
+                memmove(c->tx_buf, c->tx_buf + c->tx_sent, pending);
+                c->tx_len = pending;
+                c->tx_sent = 0;
+            }
+
+            if (frame_len <= sizeof(c->tx_buf) - c->tx_len)
+            {
+                memcpy(c->tx_buf + c->tx_len, frame, frame_len);
+                c->tx_len += frame_len;
+                if (ntrip_caster_flush_client(c, now_ticks, &total_sent))
+                {
+                    changed = true;
+                }
+            }
+            continue;
+        }
+
+        ssize_t sent = send(c->fd, frame, frame_len, MSG_DONTWAIT);
+        if (sent == (ssize_t)frame_len)
+        {
+            c->last_progress_ticks = now_ticks;
+            total_sent += (int32_t)sent;
+            continue;
+        }
+
         if (sent > 0)
         {
-            // Any accepted bytes count as progress; the unsent remainder is discarded.
-            g_client_last_progress_ticks[i] = now_ticks;
+            size_t remain = frame_len - (size_t)sent;
+            memcpy(c->tx_buf, frame + sent, remain);
+            c->tx_sent = 0;
+            c->tx_len = remain;
+            c->last_progress_ticks = now_ticks;
             total_sent += (int32_t)sent;
             continue;
         }
 
         if (sent == 0 || (sent < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)))
         {
-            if (pdTICKS_TO_MS(now_ticks - g_client_last_progress_ticks[i]) >= NTRIP_CASTER_NO_PROGRESS_TIMEOUT_MS)
+            if (pdTICKS_TO_MS(now_ticks - c->last_progress_ticks) >= NTRIP_CASTER_NO_PROGRESS_TIMEOUT_MS)
             {
                 ESP_LOGW(TAG, "Client made no send progress for %d ms, closing (fd=%d)",
-                         NTRIP_CASTER_NO_PROGRESS_TIMEOUT_MS, fd);
-                close(fd);
-                g_client_fds[i] = -1;
-                g_client_last_progress_ticks[i] = 0;
+                         NTRIP_CASTER_NO_PROGRESS_TIMEOUT_MS, c->fd);
+                ntrip_caster_close_client(c);
                 changed = true;
             }
             continue;
         }
 
-        ESP_LOGW(TAG, "Send failed, closing client (fd=%d, errno=%d)", fd, errno);
-        close(fd);
-        g_client_fds[i] = -1;
-        g_client_last_progress_ticks[i] = 0;
+        ESP_LOGW(TAG, "Send failed, closing client (fd=%d, errno=%d)", c->fd, errno);
+        ntrip_caster_close_client(c);
         changed = true;
     }
 
-    if (total_sent > 0)
-    {
-        int64_t next = (int64_t)status_get_int(STT_NTRIP_SENT_BYTES) + total_sent;
-        status_set_int(STT_NTRIP_SENT_BYTES, (next > INT32_MAX) ? INT32_MAX : (int32_t)next);
-    }
-
+    ntrip_caster_add_sent_bytes(total_sent);
     if (changed)
     {
         ntrip_caster_update_status();
+    }
+}
+
+static void ntrip_caster_consume_rtcm_frames(void)
+{
+    size_t pos = 0;
+
+    while (pos < g_rtcm_len)
+    {
+        // Sync to next 0xD3 RTCM3 preamble
+        const uint8_t* sync = memchr(g_rtcm_buf + pos, RTCM3_PREAMBLE, g_rtcm_len - pos);
+        if (sync == NULL)
+        {
+            g_rtcm_len = 0;
+            return;
+        }
+
+        pos = (size_t)(sync - g_rtcm_buf);
+        size_t avail = g_rtcm_len - pos;
+        if (avail < RTCM3_HEADER_LEN)
+        {
+            break;
+        }
+
+        // Upper 6 bits of byte 1 are reserved and must be 0 in RTCM3
+        if ((g_rtcm_buf[pos + 1] & 0xFCU) != 0)
+        {
+            pos++;
+            continue;
+        }
+
+        size_t payload_len = ((size_t)(g_rtcm_buf[pos + 1] & 0x03U) << 8) | g_rtcm_buf[pos + 2];
+        size_t frame_len = RTCM3_HEADER_LEN + payload_len + RTCM3_CRC_LEN;
+        if (frame_len > RTCM3_MAX_FRAME)
+        {
+            pos++;
+            continue;
+        }
+
+        if (avail < frame_len)
+        {
+            break;
+        }
+
+        uint32_t expected_crc = ((uint32_t)g_rtcm_buf[pos + frame_len - 3] << 16) |
+                                ((uint32_t)g_rtcm_buf[pos + frame_len - 2] << 8) |
+                                (uint32_t)g_rtcm_buf[pos + frame_len - 1];
+        uint32_t actual_crc = rtcm3_crc24q(g_rtcm_buf + pos, frame_len - RTCM3_CRC_LEN);
+        if (actual_crc != expected_crc)
+        {
+            pos++;
+            continue;
+        }
+
+        ntrip_caster_broadcast_frame(g_rtcm_buf + pos, frame_len);
+        pos += frame_len;
+    }
+
+    if (pos > 0)
+    {
+        size_t remain = g_rtcm_len - pos;
+        if (remain > 0)
+        {
+            memmove(g_rtcm_buf, g_rtcm_buf + pos, remain);
+        }
+        g_rtcm_len = remain;
+    }
+
+    if (g_rtcm_len >= sizeof(g_rtcm_buf))
+    {
+        g_rtcm_len = 0;
+    }
+}
+
+static void ntrip_caster_process_rtcm(const uint8_t* data, size_t len)
+{
+    if (data == NULL || len == 0)
+    {
+        return;
+    }
+
+    size_t offset = 0;
+    while (offset < len)
+    {
+        size_t space = sizeof(g_rtcm_buf) - g_rtcm_len;
+        size_t copy_len = (len - offset < space) ? (len - offset) : space;
+        memcpy(g_rtcm_buf + g_rtcm_len, data + offset, copy_len);
+        g_rtcm_len += copy_len;
+        offset += copy_len;
+
+        ntrip_caster_consume_rtcm_frames();
     }
 }
 
@@ -368,6 +767,7 @@ static void ntrip_caster_task(void* arg)
             if (g_caster_running)
             {
                 ntrip_caster_close_all_clients();
+                g_rtcm_len = 0;
                 g_caster_running = false;
                 ESP_LOGI(TAG, "NTRIP caster entered idle state");
             }
@@ -390,6 +790,7 @@ static void ntrip_caster_task(void* arg)
         if (!g_caster_running)
         {
             uart_flush_input(UART2_PORT);
+            g_rtcm_len = 0;
             status_set_int(STT_NTRIP_CONN_COUNT, 0);
             status_set_int(STT_NTRIP_SENT_BYTES, 0);
             status_set_int(STT_NTRIP_SERVER_STATUS, CONN_DISCONNECTED);
@@ -397,15 +798,18 @@ static void ntrip_caster_task(void* arg)
             ESP_LOGI(TAG, "NTRIP caster active in BASE mode");
         }
 
-        // Accept new client connections and clean up disconnected clients
+        // Accept new connections, advance non-blocking handshakes, clean up disconnected clients,
+        // and flush any in-flight RTCM3 frame tails
         ntrip_caster_accept_clients();
+        ntrip_caster_process_pending();
         ntrip_caster_check_clients();
+        ntrip_caster_flush_all_clients();
 
-        // Read RTCM3 messages from UART2 (50 ms timeout to gather full frames) and broadcast immediately
+        // Read RTCM3 bytes from UART2 and broadcast complete, CRC-verified frames
         int len = uart_read_bytes(UART2_PORT, g_uart_buf, sizeof(g_uart_buf), pdMS_TO_TICKS(NTRIP_CASTER_UART_TIMEOUT_MS));
         if (len > 0 && g_caster_active)
         {
-            ntrip_caster_broadcast(g_uart_buf, (size_t)len);
+            ntrip_caster_process_rtcm(g_uart_buf, (size_t)len);
         }
     }
 }
@@ -419,8 +823,11 @@ esp_err_t ntrip_caster_init(void)
 
     for (size_t i = 0; i < NTRIP_CASTER_MAX_CLIENTS; i++)
     {
-        g_client_fds[i] = -1;
-        g_client_last_progress_ticks[i] = 0;
+        ntrip_caster_reset_client(&g_clients[i]);
+    }
+    for (size_t i = 0; i < NTRIP_CASTER_MAX_PENDING; i++)
+    {
+        ntrip_caster_reset_pending(&g_pending_clients[i]);
     }
 
     // Create a non-blocking TCP listening socket on port 2101 for all network interfaces (SoftAP + STA)
