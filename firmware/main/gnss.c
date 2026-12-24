@@ -220,6 +220,11 @@ esp_err_t gnss_set_mode_base(
     // Enable Fixed Base mode
     ESP_GOTO_ON_ERROR(uart1_send_command("CFG-VALSET 0 1 0 0 CFG-TMODE-MODE 2"), fail, TAG, "Failed to enable BASE mode");
 
+    // Set measurement rate to 5 Hz (200 ms epoch). RTCM epochs follow the measurement
+    // rate, so this streams corrections 5x faster than the 1 Hz default and lets the
+    // rover resolve integer ambiguities in seconds instead of creeping toward the fix.
+    ESP_GOTO_ON_ERROR(uart1_send_command("CFG-VALSET 0 1 0 0 CFG-RATE-MEAS 200"), fail, TAG, "Failed to set measurement rate");
+
     // In Base mode:
     // ESP32 reads NAV-PVT messages from UBlox UART1, RTCM3 messages from UBlox UART2
     // ESP32 does not send any correction data to UBlox UART2
