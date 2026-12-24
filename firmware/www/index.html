@@ -7,15 +7,6 @@
   <title>GNSS Station</title>
   <link rel="stylesheet" href="pico.min.css" />
   <!-- Use Alpine.js 2.8.2 for better compability with old browsers -->
-  <script>
-    /* Configure Alpine before it starts discovering components. */
-    window.deferLoadingAlpine = function (start) {
-      if (window.Alpine) {
-        window.Alpine.ignoreFocusedForValueBinding = true;
-      }
-      start();
-    };
-  </script>
   <script defer src="alpine.min.js"></script>
   <style>
     :root {
@@ -211,8 +202,8 @@
         <label>Điểm phát</label>
         <div class="grid" style="grid-template-columns: 2fr 1fr; align-items: baseline">
           <input required x-model="config.ntrip_mntpoint" list="ntrip_mntpoint_list" autocomplete="off"
-            :placeholder="prev_mntpoint" @focus="onMntpointFocus($event.target)"
-            @click="onMntpointFocus($event.target)" @blur="onMntpointBlur($event.target)" />
+            :placeholder="prev_mntpoint" @focus="onMntpointFocus()" @click="onMntpointFocus()"
+            @blur="onMntpointBlur()" />
           <datalist id="ntrip_mntpoint_list">
             <template x-for="(mp, idx) in ntrip_mntpoint_list" :key="idx">
               <option :value="mp" x-text="mp"></option>
@@ -556,47 +547,6 @@
       return n < 10 ? "0" + n : "" + n;
     }
 
-    /* Alpine 2's x-model does not handle IME composition events. On some older
-       Android WebViews, composed text stays uncommitted until the input loses
-       focus. Mirror Vue's v-model behavior: ignore input events while composing,
-       then dispatch one when composition ends so the model is committed. */
-    (function () {
-      function isTextInput(el) {
-        if (!el || !el.tagName || el.tagName.toLowerCase() !== "input") return false;
-        return el.type !== "checkbox" && el.type !== "radio" &&
-          el.type !== "button" && el.type !== "submit" &&
-          el.type !== "reset" && el.type !== "file";
-      }
-
-      function finishComposition(el) {
-        if (!isTextInput(el) || !el.__alpineComposing) return;
-        el.__alpineComposing = false;
-        var ev = document.createEvent("Event");
-        ev.initEvent("input", true, true);
-        el.dispatchEvent(ev);
-      }
-
-      document.addEventListener("compositionstart", function (e) {
-        if (isTextInput(e.target)) {
-          e.target.__alpineComposing = true;
-        }
-      }, true);
-
-      document.addEventListener("compositionend", function (e) {
-        finishComposition(e.target);
-      }, true);
-
-      document.addEventListener("blur", function (e) {
-        finishComposition(e.target);
-      }, true);
-
-      document.addEventListener("input", function (e) {
-        if (isTextInput(e.target) && e.target.__alpineComposing) {
-          e.stopImmediatePropagation();
-        }
-      }, true);
-    })();
-
     function app() {
       return {
         heartbeat: false,
@@ -707,15 +657,6 @@
         /* Trim leading/trailing whitespace (ES5 compatible) */
         trimText: function (value) {
           return (value === null || value === undefined ? "" : "" + value).replace(/^\s+|\s+$/g, "");
-        },
-
-        /* Update an input's DOM value when reactive value binding is skipped */
-        setInputValue: function (el, value) {
-          if (!el) return;
-          var v = (value === null || value === undefined) ? "" : "" + value;
-          if (el.value !== v) {
-            el.value = v;
-          }
         },
 
         /* Validate the optional filename prefix: empty or a safe short name */
@@ -1213,19 +1154,17 @@
         },
 
         /* Temporarily clear mountpoint input on focus so datalist shows all queried options */
-        onMntpointFocus: function (el) {
+        onMntpointFocus: function () {
           if (this.ntrip_mntpoint_list.length > 0 && this.config.ntrip_mntpoint) {
             this.prev_mntpoint = this.config.ntrip_mntpoint;
             this.config.ntrip_mntpoint = "";
-            this.setInputValue(el, "");
           }
         },
 
         /* Restore previous mountpoint on blur if nothing was selected or typed */
-        onMntpointBlur: function (el) {
+        onMntpointBlur: function () {
           if (!this.config.ntrip_mntpoint && this.prev_mntpoint) {
             this.config.ntrip_mntpoint = this.prev_mntpoint;
-            this.setInputValue(el, this.config.ntrip_mntpoint);
           }
           this.prev_mntpoint = "";
         },
